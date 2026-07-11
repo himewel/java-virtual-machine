@@ -1,0 +1,25 @@
+# Quartus II / Intel FPGA generated
+db/
+incremental_db/
+output_files/
+simulation/
+*.qws
+*.rpt
+*.done
+*.jdi
+*.pin
+*.sof
+*.pof
+*.summary
+*.smsg
+*.qmsg
+*.logdb
+*.nativelink_simulation.rpt
+
+# ModelSim / Questa generated
+modelsim/work/
+modelsim/transcript
+modelsim/*.wlf
+modelsim/*.vcd
+modelsim/incremental_transcript
+modelsim/*.cr.mti
