@@ -1,55 +1,200 @@
 # Java Virtual Machine (FPGA)
 
-Implementação em VHDL de uma máquina virtual simplificada inspirada na JVM, desenvolvida como trabalho para o componente curricular de Sistemas Digitais no curso de Engenharia de Computação da Universidade Federal do Pampa.
+A VHDL implementation of a simplified Java Virtual Machine, developed as coursework for the Digital Systems course in the Computer Engineering program at Universidade Federal do Pampa (UNIPAMPA).
 
-O projeto foi sintetizado para um FPGA **Altera Cyclone III (EP3C25F324C6)** usando **Quartus II 13.0 SP1**.
+The design targets an **Altera Cyclone III (EP3C25F324C6)** FPGA using **Quartus II 13.0 SP1**.
 
-## Estrutura do repositório
+## System architecture
+
+The top-level entity `Main` connects a control unit, program memory, operand stack, local variable storage, ALU, and branch logic into a fetch–decode–execute pipeline driven by a single clock.
+
+### Block diagram
+
+```mermaid
+flowchart TB
+    subgraph Main["Main (top level)"]
+        CTRL["CONTROLE<br/>Control unit"]
+        RAM["RAM<br/>Program memory"]
+        PC["PC<br/>Program counter"]
+        STK["STACK<br/>Operand stack"]
+        ULA["ULA<br/>ALU"]
+        VAR["VAR<br/>Local variables"]
+        BR["BRANCH<br/>Jump address calc"]
+        MUX["Stack input mux"]
+    end
+
+    CLK((clk)) --> CTRL
+    CLK --> RAM
+    CLK --> PC
+    CLK --> STK
+    CLK --> ULA
+    CLK --> VAR
+    CLK --> BR
+
+    PC -->|address| RAM
+    RAM -->|q1: instruction / operand| CTRL
+    RAM -->|q1, q2: branch operands| BR
+
+    CTRL -->|control signals| PC
+    CTRL -->|control signals| STK
+    CTRL -->|control signals| ULA
+    CTRL -->|control signals| VAR
+    CTRL -->|control signals| BR
+
+    STK -->|out1, out2| ULA
+    ULA -->|eq, gt, lt| CTRL
+
+    BR -->|jump address| PC
+    MUX -->|stack data in| STK
+
+    ULA --> MUX
+    VAR --> MUX
+    CTRL -->|branch_out| MUX
+    RAM -->|q2: immediate / operand| MUX
+```
+
+### Data paths
+
+| Path | Source | Destination | Purpose |
+|------|--------|-------------|---------|
+| Instruction fetch | `PC` → `RAM` | `CONTROLE` | Read opcode and operands at the current address |
+| Stack push | Mux → `STACK` | — | Push constants, ALU results, variables, or immediates |
+| Stack pop | `STACK` → `ULA` / `VAR` | — | Pop one or two operands for arithmetic or store |
+| Variable access | `STACK` ↔ `VAR` | — | `iload` / `istore` read and write local slots |
+| Branch | `RAM` → `BRANCH` → `PC` | — | Conditional and unconditional jumps |
+
+### Stack input multiplexer
+
+`Main` selects the value pushed onto the stack based on the `data_stack_from` control signal:
+
+```mermaid
+flowchart LR
+    subgraph Sources
+        RAM2["RAM q2<br/>immediates"]
+        ICONST["CONTROLE branch_out<br/>iconst value"]
+        ALU["ULA result"]
+        VREG["VAR read data"]
+    end
+
+    MUX{"data_stack_from"}
+    STK["STACK push port"]
+
+    RAM2 -->|00| MUX
+    ICONST -->|01| MUX
+    ALU -->|10| MUX
+    VREG -->|11| MUX
+    MUX --> STK
+```
+
+| `data_stack_from` | Selected source |
+|-------------------|-----------------|
+| `00` | `RAM.q2` — immediate operand (`bipush`) |
+| `01` | `CONTROLE.branch_out` — encoded constant (`iconst_<n>`) |
+| `10` | `ULA.outOP` — arithmetic result (`iadd`, `isub`, `imul`) |
+| `11` | `VAR.q` — loaded local variable (`iload`, `iload_<n>`) |
+
+### Instruction execution flow
+
+Each instruction passes through a multi-cycle state machine in `CONTROLE`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> resetPC
+    resetPC --> leInstrucao: reset
+    leInstrucao --> decodifica: latch opcode
+    decodifica --> escrevePilha: iconst / bipush
+    decodifica --> leMemoria: iload / iload_n
+    decodifica --> lePilha: istore / arith / if_icmp
+    decodifica --> incremento_adicional: goto / goto_w
+    decodifica --> NOP: unknown opcode
+    leMemoria --> escrevePilha
+    escrevePilha --> atualizaPC: single-byte instr
+    escrevePilha --> atualizaPC2: multi-byte instr
+    lePilha --> escrevePilha: iadd / isub / imul
+    lePilha --> escreveMemoria: istore / istore_n
+    lePilha --> incremento_adicional: if_icmp
+    escreveMemoria --> atualizaPC
+    incremento_adicional --> leBranch1
+    leBranch1 --> atualizaPC2: branch taken / goto
+    leBranch1 --> incremento_adicional2: read 2nd addr byte
+    incremento_adicional2 --> leBranch2
+    leBranch2 --> atualizaPC2
+    atualizaPC --> leInstrucao: PC += 1
+    atualizaPC2 --> leInstrucao: PC += 2
+    NOP --> NOP
+```
+
+### Memory model
+
+```mermaid
+flowchart TB
+    subgraph AddressSpace["8-bit unified address space (RAM)"]
+        PROG["Program bytes<br/>opcodes + inline operands"]
+    end
+
+    subgraph StackMem["Operand stack (STACK)"]
+        TOS["Top of stack<br/>32 entries × 8 bits"]
+    end
+
+    subgraph LocalMem["Local variables (VAR)"]
+        SLOTS["Indexed slots<br/>32 entries × 8 bits"]
+    end
+
+    PC2["PC"] -->|read addr| PROG
+    PROG --> CTRL2["CONTROLE"]
+    CTRL2 --> TOS
+    TOS --> SLOTS
+    SLOTS --> TOS
+```
+
+Program bytes and inline operands live in `RAM` (initialized at synthesis via `init_rom`). Runtime data uses the hardware stack (`STACK`) and indexed local variable slots (`VAR`).
+
+## Repository layout
 
 ```
 .
-├── Java.qpf / Java.qsf   # Projeto Quartus (síntese e simulação integrada)
-├── *.vhd                 # Código-fonte VHDL para síntese no FPGA
-├── waveforms/            # Formas de onda (.vwf) para simulação no Quartus
-└── modelsim/             # Simulação RTL standalone com ModelSim
-    ├── *.vhd             # Fontes adaptadas para simulação (com sinais de depuração)
-    ├── TESTBENCH.vhd     # Bancada de testes
-    ├── wave.do           # Script de formas de onda do ModelSim
-    ├── Java.mpf          # Projeto ModelSim
-    └── *.data            # Programas de exemplo para carregar na ROM (opcional)
+├── Java.qpf / Java.qsf   # Quartus project (synthesis and integrated simulation)
+├── *.vhd                 # VHDL sources for FPGA synthesis
+├── waveforms/            # Waveform files (.vwf) for Quartus simulation
+└── modelsim/             # Standalone RTL simulation with ModelSim
+    ├── *.vhd             # Simulation sources (with extra debug ports)
+    ├── TESTBENCH.vhd     # Test bench
+    ├── wave.do           # ModelSim waveform script
+    ├── Java.mpf          # ModelSim project
+    └── *.data            # Example ROM programs (optional)
 ```
 
-Os arquivos em `db/`, `incremental_db/`, `output_files/` e `simulation/` são gerados automaticamente pelo Quartus e não fazem parte do repositório. Eles são recriados ao compilar o projeto.
+Files under `db/`, `incremental_db/`, `output_files/`, and `simulation/` are generated by Quartus at compile time and are not tracked in the repository.
 
-### Diferença entre as duas pastas de fontes
+### Root vs. `modelsim/` sources
 
-Os arquivos `.vhd` na raiz são usados pelo Quartus para síntese no FPGA. Os arquivos em `modelsim/` são variantes para simulação RTL: expõem sinais adicionais de depuração (por exemplo, `state_out` e `stack_out2` em `Main.vhd`) e usam interfaces ligeiramente diferentes em alguns módulos (como `RAM.vhd`, que aceita endereço em `std_logic_vector`).
+The `.vhd` files at the repository root are used by Quartus for FPGA synthesis. The copies in `modelsim/` are adapted for RTL simulation: they expose additional debug signals (for example `state_out` and `stack_out2` on `Main`) and use slightly different interfaces in some modules (for example `RAM` accepts addresses as `std_logic_vector` instead of `integer`).
 
-## Requisitos
+## Requirements
 
-- [Quartus II 13.0 SP1](https://www.intel.com/content/www/us/en/collections/products/fpga/software/downloads.html) (ou versão compatível)
-- ModelSim-Altera (incluído na instalação do Quartus) ou ModelSim/Questa standalone
+- [Quartus II 13.0 SP1](https://www.intel.com/content/www/us/en/collections/products/fpga/software/downloads.html) (or a compatible version)
+- ModelSim-Altera (bundled with Quartus) or standalone ModelSim/Questa
 
-## Compilação (síntese no FPGA)
+## Building (FPGA synthesis)
 
-1. Abra o projeto `Java.qpf` no Quartus II.
-2. Verifique as configurações do dispositivo em **Assignments → Device** (Cyclone III, EP3C25F324C6).
-3. Execute **Processing → Start Compilation** (ou `Ctrl+L`).
-4. Os artefatos gerados aparecerão em `output_files/` (por exemplo, `Java.sof` para programar o FPGA).
+1. Open `Java.qpf` in Quartus II.
+2. Confirm the device under **Assignments → Device** (Cyclone III, EP3C25F324C6).
+3. Run **Processing → Start Compilation** (or press `Ctrl+L`).
+4. Build artifacts appear in `output_files/` (for example `Java.sof` for FPGA programming).
 
-## Simulação
+## Simulation
 
-### Opção 1: Quartus + ModelSim-Altera (NativeLink)
+### Option 1: Quartus + ModelSim-Altera (NativeLink)
 
-1. Abra `Java.qpf` no Quartus.
-2. Configure a ferramenta de simulação em **Assignments → Settings → EDA Tool Settings → Simulation** (ModelSim-Altera, VHDL, netlist funcional).
-3. Selecione a forma de onda desejada em `waveforms/` (o projeto referencia `Waveform.vwf` até `Waveform4.vwf`).
-4. Execute **Processing → Start Simulation** (ou **Tools → Run Simulation Tool → RTL Simulation**).
+1. Open `Java.qpf` in Quartus.
+2. Set the simulation tool under **Assignments → Settings → EDA Tool Settings → Simulation** (ModelSim-Altera, VHDL, functional netlist).
+3. Pick a waveform from `waveforms/` (the project references `Waveform.vwf` through `Waveform4.vwf`).
+4. Run **Processing → Start Simulation** (or **Tools → Run Simulation Tool → RTL Simulation**).
 
-### Opção 2: ModelSim standalone
+### Option 2: Standalone ModelSim
 
-1. Entre na pasta `modelsim/`.
-2. Abra o projeto `Java.mpf` no ModelSim (ou pela linha de comando):
+1. Change into the `modelsim/` directory.
+2. Open `Java.mpf` in ModelSim, or run from the command line:
 
    ```bash
    cd modelsim
@@ -60,40 +205,40 @@ Os arquivos `.vhd` na raiz são usados pelo Quartus para síntese no FPGA. Os ar
    run -all
    ```
 
-3. O programa inicial da ROM está definido na função `init_rom` de `modelsim/RAM.vhd`. Para testar outros programas, descomente uma das linhas `InitRomFromFile` e use os arquivos `.data` correspondentes:
+3. The default ROM program is defined in the `init_rom` function inside `modelsim/RAM.vhd`. To run other programs, uncomment one of the `InitRomFromFile` lines and use the matching `.data` file:
 
-   | Arquivo       | Descrição (programa de teste)      |
-   |---------------|------------------------------------|
-   | `soma2e4.data`   | Soma de 2 + 4                      |
-   | `compara2e3.data`| Comparação condicional (2 e 3)     |
-   | `somaAte5.data`  | Soma iterativa até 5               |
+   | File | Test program |
+   |------|--------------|
+   | `soma2e4.data` | Add 2 + 4 |
+   | `compara2e3.data` | Conditional branch comparing 2 and 3 |
+   | `somaAte5.data` | Iterative sum up to 5 |
 
-## Conjunto de instruções
+## Instruction set
 
-Os dados são armazenados na RAM com 8 bits. A maioria das instruções é identificada pelos 4 bits de maior magnitude; algumas usam 5 bits.
+All data values are 8-bit. Most instructions are identified by the 4 most significant bits; some use 5 bits.
 
-| Opcode   | Instrução    | Descrição |
-|----------|--------------|-----------|
-| `0000`   | `iconst_<n>` | Insere um inteiro na pilha. Se o 4º bit de menor magnitude for `1`, os 3 bits seguintes definem N positivo; caso contrário, N é negativo. |
-| `00010`  | `bipush`     | Insere na pilha o inteiro da posição de memória seguinte. |
-| `00011`  | `iload`      | Carrega da memória de dados para a pilha; o endereço está na posição seguinte. |
-| `0010x`  | `iload_<n>`  | Carrega da memória de dados para a pilha; o endereço está nos 3 bits de menor magnitude. |
-| `0011`   | `istore`     | Armazena da pilha na memória de dados; o endereço está na posição seguinte. |
-| `0101`   | `istore_<n>` | Armazena da pilha na memória de dados; o endereço está nos 3 bits de menor magnitude. |
-| `0110`   | `iadd`/`isub`/`imul` | Dois inteiros da pilha vão para a ULA. Os 2 bits de menor magnitude definem a operação: `00` soma, `10` subtração, `01` multiplicação. |
-| `1010`   | `if_icmp`    | Compara dois inteiros da pilha. Se verdadeiro, pula as duas posições seguintes (endereços de salto); se falso, carrega os endereços e salta no PC. Comparações nos 4 bits de menor magnitude: `1111` EQ, `0000` NE, `0001` LT, `0010` GE, `0011` GT, `0100` LE. |
-| `1011`   | `goto`       | Salto incondicional usando os inteiros das duas posições seguintes. |
-| `1100`   | `goto_w`     | Salto incondicional usando os inteiros das quatro posições seguintes. |
+| Opcode | Instruction | Description |
+|--------|-------------|-------------|
+| `0000` | `iconst_<n>` | Push an integer. If the 4th least-significant bit is `1`, the next 3 bits encode a positive *N*; otherwise *N* is negative. |
+| `00010` | `bipush` | Push the byte at the next memory address. |
+| `00011` | `iload` | Load from local variable memory to the stack; address is at the next byte. |
+| `0010x` | `iload_<n>` | Load from local variable memory; address is in the 3 least-significant bits. |
+| `0011` | `istore` | Store from stack to local variable memory; address is at the next byte. |
+| `0101` | `istore_<n>` | Store from stack to local variable memory; address is in the 3 least-significant bits. |
+| `0110` | `iadd` / `isub` / `imul` | Pop two stack values into the ALU. The 2 least-significant bits select the operation: `00` add, `10` subtract, `01` multiply. |
+| `1010` | `if_icmp` | Compare two stack values. If the condition is true, skip the next two address bytes; otherwise load them and jump. Comparison in the 4 LSBs: `1111` EQ, `0000` NE, `0001` LT, `0010` GE, `0011` GT, `0100` LE. |
+| `1011` | `goto` | Unconditional jump using the two bytes that follow. |
+| `1100` | `goto_w` | Unconditional jump using the four bytes that follow. |
 
-## Módulos
+## Modules
 
-| Módulo     | Função |
-|------------|--------|
-| `Main`     | Entidade de topo; integra todos os componentes |
-| `CONTROLE` | Unidade de controle; decodifica instruções e coordena o fluxo |
-| `PC`       | Contador de programa |
-| `RAM`      | Memória de instruções e dados |
-| `Stack`    | Pilha de operandos |
-| `ULA`      | Unidade lógica e aritmética |
-| `VAR`      | Variáveis locais (memória indexada) |
-| `BRANCH`   | Lógica de comparação e desvios condicionais |
+| Module | Role |
+|--------|------|
+| `Main` | Top-level entity; wires all components together |
+| `CONTROLE` | Control unit; decodes instructions and drives the datapath |
+| `PC` | Program counter with increment-by-1 and increment-by-2 modes |
+| `RAM` | Program memory with initialized bytecode |
+| `STACK` | Operand stack (push/pop, dual read ports) |
+| `ULA` | Arithmetic/logic unit (add, subtract, multiply, compare flags) |
+| `VAR` | Indexed local variable memory |
+| `BRANCH` | Computes jump target addresses from inline operands |
